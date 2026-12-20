@@ -1,0 +1,150 @@
+// Shared messages of the LLM gateway API.
+//
+// Contract rules:
+// - Every field is optional-safe. An enum value the gateway does not know is
+//   answered with INVALID_ARGUMENT instead of being guessed.
+// - Enum values carry their enum name as prefix (proto3 enum values share one
+//   scope per package; `CANCELLED` would otherwise clash between ErrorClass
+//   and Status). Generated Rust strips the prefix (`ErrorClass::Timeout`).
+// - Images travel as references, never as bytes. Max message size 8 MiB.
+syntax = "proto3";
+
+package llmgw.v1;
+
+enum Mode {
+  MODE_UNSPECIFIED = 0;
+  MODE_SYNC = 1;
+  MODE_ASYNC = 2;
+}
+
+// Scheduling class of an operation. The rule's priority is authoritative; it
+// picks the async queue lane.
+enum Priority {
+  PRIORITY_UNSPECIFIED = 0;
+  PRIORITY_INTERACTIVE = 1;
+  PRIORITY_STANDARD = 2;
+  PRIORITY_BACKGROUND = 3;
+  PRIORITY_BULK = 4;
+}
+
+// A provider slot. Each route is bound to one provider adapter at start-up.
+enum Route {
+  ROUTE_UNSPECIFIED = 0;
+  ROUTE_PRIMARY = 1;
+  ROUTE_SECONDARY = 2;
+  ROUTE_LOCAL = 3;
+}
+
+// Why an attempt failed. HTTP answers are classified by the provider adapter;
+// circuit and fallback decisions are made by the gateway.
+enum ErrorClass {
+  ERROR_CLASS_UNSPECIFIED = 0;
+  ERROR_CLASS_TIMEOUT = 1;
+  ERROR_CLASS_HTTP_5XX = 2;
+  ERROR_CLASS_OVERLOADED = 3;
+  ERROR_CLASS_RATE_LIMITED = 4;
+  ERROR_CLASS_AUTH = 5;
+  ERROR_CLASS_CREDIT_EXHAUSTED = 6;
+  ERROR_CLASS_NETWORK = 7;
+  ERROR_CLASS_INVALID_OUTPUT = 8;
+  ERROR_CLASS_EMPTY_REPLY = 9;
+  ERROR_CLASS_MODEL_MISMATCH = 10;
+  ERROR_CLASS_REFUSAL = 11;
+  ERROR_CLASS_INVALID_REQUEST = 12;
+  ERROR_CLASS_CANCELLED = 13;
+  ERROR_CLASS_INTERNAL = 14;
+  // A 4xx the request cannot explain (404, unknown status): falls back to the
+  // next route and pages. Only HTTP 413 and a 400 `invalid_request_error`
+  // are INVALID_REQUEST.
+  ERROR_CLASS_PROVIDER_REJECTED = 15;
+}
+
+// State of a gateway request, and the outcome of a finished one.
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  STATUS_QUEUED = 1;
+  STATUS_RUNNING = 2;
+  STATUS_COMPLETED = 3;
+  STATUS_FAILED = 4;
+  STATUS_CANCELLED = 5;
+  STATUS_REFUSED = 6;
+}
+
+// Idempotency: the request_id plus the canonical hash of every field except
+// request_id, trace_parent, deadline_ms, plan and the expiry of an image URL
+// (see `proto/fixtures/input-hash.json`). An image is hashed by sha256,
+// size_bytes and content_type only.
+message RequestMeta {
+  string request_id = 1;                 // UUID; idempotency key together with the input hash
+  string operation = 2;                  // name of an operation rule, e.g. "summarize"
+  Mode mode = 3;
+  Priority priority = 4;                 // hint; the rule's priority is authoritative
+  string channel = 5;                    // hint; the rule's budget channel is authoritative
+  string tenant_id = 6;                  // who pays; optional UUID
+  string actor_id = 7;                   // who acted; optional UUID
+  repeated string subject_ids = 8;       // quota subjects; sorted, unique UUIDs
+  Plan plan = 9;
+  uint32 deadline_ms = 10;               // caller budget; clamped by the rule
+  Stickiness sticky = 11;
+  string trace_parent = 12;              // W3C traceparent
+  string prompt_version = 13;            // free text, copied to the usage ledger
+  string caller_ref = 14;                // opaque caller key echoed with the result
+}
+
+message Plan {
+  string code = 1;                       // e.g. "free" or "pro"
+  QuotaLimits limits = 2;
+}
+
+message QuotaLimits {
+  // Overrides the rule's `daily_subject_limit` for this request.
+  optional uint32 daily_subject_limit = 1;
+}
+
+message Stickiness {
+  // Keeps one route for every request that shares the key (for example the
+  // turns of one conversation, so a provider prompt cache stays warm).
+  string sticky_key = 1;
+}
+
+message PromptPart {
+  string text = 1;
+  bool cacheable = 2;                    // order kept; cacheable parts first
+}
+
+message ImageRef {
+  string url = 1;                        // signed; valid past the request deadline
+  string sha256 = 2;
+  uint32 size_bytes = 3;
+  string content_type = 4;
+  uint64 expires_unix_ms = 5;
+}
+
+message AiInput {
+  string system = 1;
+  repeated PromptPart parts = 2;
+  string response_schema_json = 3;       // empty means plain text answer
+  repeated ImageRef images = 4;          // at most 5, at most 10 MiB each
+  string reasoning_effort = 5;           // hint: low|medium|high
+  uint32 max_output_tokens = 6;          // hint; the step caps it
+}
+
+message Usage {
+  bool reported = 1;
+  uint64 input_tokens = 2;               // fresh + cache read + cache write
+  uint64 cache_read_tokens = 3;
+  uint64 cache_write_tokens = 4;
+  uint64 output_tokens = 5;
+  uint64 reasoning_tokens = 6;
+}
+
+message AttemptInfo {
+  uint32 attempt = 1;
+  Route route = 2;
+  string provider = 3;
+  string model = 4;
+  uint64 latency_ms = 5;
+  bool ok = 6;
+  ErrorClass error = 7;
+  string fallback_reason = 8;
+}

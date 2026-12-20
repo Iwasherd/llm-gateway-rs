@@ -1,0 +1,13 @@
+// Body of a row in `ai.jobs`, the Postgres-backed async queue. The prompt
+// input is stored only here, as protobuf bytes, and the row is deleted when
+// the job is acknowledged: `ai.requests` itself keeps no prompt text.
+syntax = "proto3";
+
+package llmgw.v1;
+
+import "llmgw/v1/common.proto";
+
+message AsyncJob {
+  RequestMeta meta = 1;
+  AiInput input = 2;
+}

@@ -1,0 +1,418 @@
+{
+  "version": 1,
+  "description": "Error class vectors. http: a non-2xx provider answer reduced to status, error.type and whether a retry-after header was present; in the messages style error.type is read before the status. transport: calls without an HTTP answer. stop_reasons: 2xx answers; class null means the answer is usable. classes: circuit effect (count_failure: 3 in 60 s opens for 5 min; open_now; none), fallback (next_step; once: at most one fallback per request for this class; once_if_rule_allows: the same, and only if the rule's fallback_on_invalid_output is true; stop) and whether the class pages at once. credit_exhausted_circuit: how long a target's circuit stays open after CREDIT_EXHAUSTED.",
+  "http": [
+    {
+      "style": "messages",
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "retry_after": false,
+      "class": "ERROR_CLASS_INVALID_REQUEST",
+      "note": "our request is malformed"
+    },
+    {
+      "style": "messages",
+      "status": 422,
+      "error_type": "invalid_request_error",
+      "retry_after": false,
+      "class": "ERROR_CLASS_PROVIDER_REJECTED",
+      "note": "invalid_request_error counts only with status 400"
+    },
+    {
+      "style": "messages",
+      "status": 401,
+      "error_type": "authentication_error",
+      "retry_after": false,
+      "class": "ERROR_CLASS_AUTH"
+    },
+    {
+      "style": "messages",
+      "status": 403,
+      "error_type": "permission_error",
+      "retry_after": false,
+      "class": "ERROR_CLASS_AUTH"
+    },
+    {
+      "style": "messages",
+      "status": 402,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_CREDIT_EXHAUSTED"
+    },
+    {
+      "style": "messages",
+      "status": 400,
+      "error_type": "billing_error",
+      "retry_after": false,
+      "class": "ERROR_CLASS_CREDIT_EXHAUSTED",
+      "note": "billing_error wins over the status"
+    },
+    {
+      "style": "messages",
+      "status": 404,
+      "error_type": "not_found_error",
+      "retry_after": false,
+      "class": "ERROR_CLASS_PROVIDER_REJECTED",
+      "note": "for example an unknown model: another route may serve it"
+    },
+    {
+      "style": "messages",
+      "status": 404,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_PROVIDER_REJECTED"
+    },
+    {
+      "style": "messages",
+      "status": 413,
+      "error_type": "request_too_large",
+      "retry_after": false,
+      "class": "ERROR_CLASS_INVALID_REQUEST",
+      "note": "the status decides: 413 is the request size"
+    },
+    {
+      "style": "messages",
+      "status": 413,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_INVALID_REQUEST"
+    },
+    {
+      "style": "messages",
+      "status": 429,
+      "error_type": "rate_limit_error",
+      "retry_after": true,
+      "class": "ERROR_CLASS_RATE_LIMITED"
+    },
+    {
+      "style": "messages",
+      "status": 429,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_RATE_LIMITED"
+    },
+    {
+      "style": "messages",
+      "status": 500,
+      "error_type": "api_error",
+      "retry_after": false,
+      "class": "ERROR_CLASS_HTTP_5XX"
+    },
+    {
+      "style": "messages",
+      "status": 502,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_HTTP_5XX"
+    },
+    {
+      "style": "messages",
+      "status": 504,
+      "error_type": "timeout_error",
+      "retry_after": false,
+      "class": "ERROR_CLASS_TIMEOUT"
+    },
+    {
+      "style": "messages",
+      "status": 504,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_TIMEOUT"
+    },
+    {
+      "style": "messages",
+      "status": 529,
+      "error_type": "overloaded_error",
+      "retry_after": false,
+      "class": "ERROR_CLASS_OVERLOADED"
+    },
+    {
+      "style": "messages",
+      "status": 529,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_OVERLOADED"
+    },
+    {
+      "style": "messages",
+      "status": 418,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_PROVIDER_REJECTED",
+      "note": "any other 4xx"
+    },
+    {
+      "style": "messages",
+      "status": 400,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_PROVIDER_REJECTED",
+      "note": "a 400 without invalid_request_error"
+    },
+    {
+      "style": "chat_completions",
+      "status": 400,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_PROVIDER_REJECTED",
+      "note": "only 413 is INVALID_REQUEST in this style"
+    },
+    {
+      "style": "chat_completions",
+      "status": 404,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_PROVIDER_REJECTED"
+    },
+    {
+      "style": "chat_completions",
+      "status": 413,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_INVALID_REQUEST"
+    },
+    {
+      "style": "chat_completions",
+      "status": 422,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_PROVIDER_REJECTED"
+    },
+    {
+      "style": "chat_completions",
+      "status": 401,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_AUTH"
+    },
+    {
+      "style": "chat_completions",
+      "status": 403,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_AUTH"
+    },
+    {
+      "style": "chat_completions",
+      "status": 402,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_CREDIT_EXHAUSTED"
+    },
+    {
+      "style": "chat_completions",
+      "status": 429,
+      "error_type": null,
+      "retry_after": true,
+      "class": "ERROR_CLASS_RATE_LIMITED"
+    },
+    {
+      "style": "chat_completions",
+      "status": 429,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_RATE_LIMITED"
+    },
+    {
+      "style": "chat_completions",
+      "status": 429,
+      "error_type": "insufficient_quota",
+      "retry_after": false,
+      "class": "ERROR_CLASS_CREDIT_EXHAUSTED",
+      "note": "the account's quota is gone"
+    },
+    {
+      "style": "chat_completions",
+      "status": 408,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_TIMEOUT"
+    },
+    {
+      "style": "chat_completions",
+      "status": 500,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_HTTP_5XX"
+    },
+    {
+      "style": "chat_completions",
+      "status": 503,
+      "error_type": null,
+      "retry_after": false,
+      "class": "ERROR_CLASS_HTTP_5XX"
+    }
+  ],
+  "transport": [
+    {
+      "failure": "timeout",
+      "class": "ERROR_CLASS_TIMEOUT"
+    },
+    {
+      "failure": "network",
+      "class": "ERROR_CLASS_NETWORK"
+    },
+    {
+      "failure": "cancelled",
+      "class": "ERROR_CLASS_CANCELLED"
+    }
+  ],
+  "stop_reasons": [
+    {
+      "style": "messages",
+      "stop_reason": "end_turn",
+      "class": null
+    },
+    {
+      "style": "messages",
+      "stop_reason": "stop_sequence",
+      "class": null
+    },
+    {
+      "style": "messages",
+      "stop_reason": "max_tokens",
+      "class": "ERROR_CLASS_INVALID_OUTPUT"
+    },
+    {
+      "style": "messages",
+      "stop_reason": "refusal",
+      "class": "ERROR_CLASS_REFUSAL"
+    },
+    {
+      "style": "messages",
+      "stop_reason": "tool_use",
+      "class": "ERROR_CLASS_INVALID_OUTPUT"
+    },
+    {
+      "style": "messages",
+      "stop_reason": "pause_turn",
+      "class": "ERROR_CLASS_INVALID_OUTPUT"
+    },
+    {
+      "style": "chat_completions",
+      "stop_reason": "stop",
+      "class": null
+    },
+    {
+      "style": "chat_completions",
+      "stop_reason": "length",
+      "class": "ERROR_CLASS_INVALID_OUTPUT"
+    },
+    {
+      "style": "chat_completions",
+      "stop_reason": "content_filter",
+      "class": "ERROR_CLASS_REFUSAL"
+    },
+    {
+      "style": "chat_completions",
+      "stop_reason": "tool_calls",
+      "class": "ERROR_CLASS_INVALID_OUTPUT"
+    }
+  ],
+  "classes": [
+    {
+      "class": "ERROR_CLASS_TIMEOUT",
+      "circuit": "count_failure",
+      "fallback": "next_step",
+      "pages": false
+    },
+    {
+      "class": "ERROR_CLASS_HTTP_5XX",
+      "circuit": "count_failure",
+      "fallback": "next_step",
+      "pages": false
+    },
+    {
+      "class": "ERROR_CLASS_OVERLOADED",
+      "circuit": "count_failure",
+      "fallback": "next_step",
+      "pages": false
+    },
+    {
+      "class": "ERROR_CLASS_RATE_LIMITED",
+      "circuit": "count_failure",
+      "fallback": "next_step",
+      "pages": false
+    },
+    {
+      "class": "ERROR_CLASS_AUTH",
+      "circuit": "count_failure",
+      "fallback": "next_step",
+      "pages": true
+    },
+    {
+      "class": "ERROR_CLASS_CREDIT_EXHAUSTED",
+      "circuit": "open_now",
+      "fallback": "next_step",
+      "pages": true
+    },
+    {
+      "class": "ERROR_CLASS_NETWORK",
+      "circuit": "count_failure",
+      "fallback": "next_step",
+      "pages": false
+    },
+    {
+      "class": "ERROR_CLASS_INVALID_OUTPUT",
+      "circuit": "none",
+      "fallback": "once_if_rule_allows",
+      "pages": false
+    },
+    {
+      "class": "ERROR_CLASS_EMPTY_REPLY",
+      "circuit": "none",
+      "fallback": "next_step",
+      "pages": false
+    },
+    {
+      "class": "ERROR_CLASS_MODEL_MISMATCH",
+      "circuit": "none",
+      "fallback": "next_step",
+      "pages": true
+    },
+    {
+      "class": "ERROR_CLASS_REFUSAL",
+      "circuit": "none",
+      "fallback": "stop",
+      "pages": false
+    },
+    {
+      "class": "ERROR_CLASS_INVALID_REQUEST",
+      "circuit": "none",
+      "fallback": "once",
+      "pages": false
+    },
+    {
+      "class": "ERROR_CLASS_CANCELLED",
+      "circuit": "none",
+      "fallback": "stop",
+      "pages": false
+    },
+    {
+      "class": "ERROR_CLASS_INTERNAL",
+      "circuit": "none",
+      "fallback": "next_step",
+      "pages": false
+    },
+    {
+      "class": "ERROR_CLASS_PROVIDER_REJECTED",
+      "circuit": "count_failure",
+      "fallback": "next_step",
+      "pages": true
+    }
+  ],
+  "credit_exhausted_circuit": [
+    {
+      "target": "primary",
+      "open": "for_seconds_then_half_open_probe",
+      "seconds": 3600,
+      "note": "prepaid credits can be topped up at any time"
+    },
+    {
+      "target": "secondary",
+      "open": "until_next_utc_day",
+      "seconds": null,
+      "note": "a daily consumption cap resets at 00:00 UTC"
+    }
+  ]
+}

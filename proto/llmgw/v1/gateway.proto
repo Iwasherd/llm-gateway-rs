@@ -1,0 +1,82 @@
+// Callers to the gateway.
+//
+// Errors:
+// - same request_id with a different input hash: ALREADY_EXISTS;
+// - malformed metadata or an unknown enum value: INVALID_ARGUMENT;
+// - unknown operation or an operation without an enabled route step:
+//   FAILED_PRECONDITION. It is produced only by admission, before anything is
+//   stored and before any provider call, so "nothing ran" holds;
+// - Submit whose job could not be stored, or a dependency that is down:
+//   UNAVAILABLE (retry with the same request_id);
+// - a caller that may not use the method: PERMISSION_DENIED; no or an unknown
+//   bearer token: UNAUTHENTICATED.
+syntax = "proto3";
+
+package llmgw.v1;
+
+import "llmgw/v1/common.proto";
+
+service LlmGateway {
+  rpc Run(RunRequest) returns (RunResponse);                               // sync
+  rpc Submit(SubmitRequest) returns (SubmitResponse);                      // async, queued in Postgres
+  rpc Get(GetRequest) returns (GetResponse);                               // state or result by request_id
+  rpc Cancel(CancelRequest) returns (CancelResponse);
+  rpc CancelSubject(CancelSubjectRequest) returns (CancelSubjectResponse); // cancels every open request about a subject
+}
+
+message RunRequest {
+  RequestMeta meta = 1;
+  AiInput input = 2;
+}
+
+message SubmitRequest {
+  RequestMeta meta = 1;
+  AiInput input = 2;
+}
+
+message RunResponse {
+  Status status = 1;                     // COMPLETED | FAILED | CANCELLED | REFUSED
+  string answer_json = 2;
+  string answer_text = 3;
+  Route route = 4;
+  string provider = 5;
+  string model = 6;
+  Usage usage = 7;
+  repeated AttemptInfo attempts = 8;
+  ErrorClass error = 9;
+  string error_message = 10;             // fixed operator text, never model output
+  bool replayed = 11;
+}
+
+message SubmitResponse {
+  Status status = 1;                     // QUEUED on first accept
+  bool replayed = 2;
+}
+
+message GetRequest {
+  string request_id = 1;
+  uint32 wait_ms = 2;                    // long-poll capped at 30 s
+}
+
+message GetResponse {
+  Status status = 1;
+  RunResponse result = 2;
+}
+
+message CancelRequest {
+  string request_id = 1;
+  string reason = 2;
+}
+
+message CancelResponse {
+  Status status = 1;                     // state after the cancel request
+}
+
+message CancelSubjectRequest {
+  string subject_id = 1;
+  string reason = 2;
+}
+
+message CancelSubjectResponse {
+  uint32 cancelled = 1;
+}
