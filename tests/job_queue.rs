@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use llm_gateway::application::ports::JobQueue;
 use llm_gateway::domain::rules::Priority;
+use llm_gateway::infrastructure::postgres::queue::WorkerLimits;
 use llm_gateway::interface::grpc::pb;
-use support::{Harness, meta, text_input};
+use support::{Harness, eventually, fast_workers, meta, text_input};
 use uuid::Uuid;
 
 async fn submit(h: &Harness, operation: &str, deadline_ms: u32) -> Uuid {
@@ -174,4 +175,149 @@ async fn expired_jobs_are_not_claimed_but_taken_for_failing() {
     );
     assert_eq!(h.store.take_expired(10).await.unwrap(), vec![id]);
     assert!(h.store.take_expired(10).await.unwrap().is_empty());
+}
+
+/// Workers with a short visibility timeout, to exercise the heartbeat.
+fn heartbeat_workers(visibility: Duration) -> WorkerLimits {
+    WorkerLimits {
+        visibility,
+        ..fast_workers()
+    }
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_a_job_that_is_still_running() {
+    let Some(h) = Harness::start().await else {
+        return;
+    };
+    h.route("summarize", &["primary"]).await;
+    h.primary.set_delay(Duration::from_millis(1_200));
+    let id = submit(&h, "summarize", 60_000).await;
+    let (stop, workers) = h.start_workers(h.gateway.clone(), fast_workers());
+    assert!(
+        eventually(Duration::from_secs(10), || async { h.primary.calls() == 1 }).await,
+        "a worker started the call"
+    );
+
+    // SIGTERM while the provider call is in flight.
+    stop.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(20), workers)
+        .await
+        .expect("the workers stop within the drain budget")
+        .unwrap();
+
+    // The drain returned only after the job was finished and acked.
+    let stored = h
+        .scalar_i64(&format!(
+            "SELECT count(*) FROM ai.request_results WHERE request_id = '{id}'"
+        ))
+        .await;
+    assert_eq!(stored, 1, "the answer was stored before shutdown completed");
+    assert_eq!(h.scalar_i64("SELECT count(*) FROM ai.jobs").await, 0);
+    assert_eq!(h.primary.calls(), 1, "nothing was called twice");
+}
+
+#[tokio::test]
+async fn a_full_lane_does_not_claim_after_shutdown() {
+    let Some(h) = Harness::start().await else {
+        return;
+    };
+    h.route("summarize", &["primary"]).await;
+    h.primary.set_delay(Duration::from_millis(800));
+    let mut limits = fast_workers();
+    limits.prefetch.insert(Priority::Standard, 1);
+    submit(&h, "summarize", 60_000).await;
+    let second = submit(&h, "summarize", 60_000).await;
+    let (stop, workers) = h.start_workers(h.gateway.clone(), limits);
+    assert!(eventually(Duration::from_secs(10), || async { h.primary.calls() == 1 }).await);
+    stop.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(20), workers)
+        .await
+        .unwrap()
+        .unwrap();
+    // The one slot was busy at shutdown: the second job stays queued.
+    assert_eq!(h.primary.calls(), 1);
+    let queued = h
+        .scalar_i64(&format!(
+            "SELECT count(*) FROM ai.jobs WHERE request_id = '{second}'"
+        ))
+        .await;
+    assert_eq!(queued, 1);
+}
+
+#[tokio::test]
+async fn a_job_that_outlives_its_visibility_timeout_is_not_delivered_again() {
+    let Some(h) = Harness::start().await else {
+        return;
+    };
+    h.route("summarize", &["primary"]).await;
+    h.primary.set_delay(Duration::from_millis(3_000));
+    let id = submit(&h, "summarize", 60_000).await;
+    let (stop, workers) =
+        h.start_workers(h.gateway.clone(), heartbeat_workers(Duration::from_secs(1)));
+    assert!(eventually(Duration::from_secs(10), || async { h.primary.calls() == 1 }).await);
+
+    // Three visibility timeouts later the job is still running and still
+    // hidden: the heartbeat extended it.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(
+        h.store
+            .claim(Priority::Standard, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .is_none(),
+        "a running job stays invisible"
+    );
+    let deliveries = h
+        .scalar_i64(&format!(
+            "SELECT deliveries::bigint FROM ai.jobs WHERE request_id = '{id}'"
+        ))
+        .await;
+    assert_eq!(deliveries, 1);
+
+    stop.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(20), workers)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(h.primary.calls(), 1);
+    assert_eq!(h.scalar_i64("SELECT count(*) FROM ai.jobs").await, 0);
+}
+
+#[tokio::test]
+async fn a_late_extend_never_hides_a_job_that_is_visible_again() {
+    let Some(h) = Harness::start().await else {
+        return;
+    };
+    h.route("summarize", &["primary"]).await;
+    let id = submit(&h, "summarize", 60_000).await;
+    h.store
+        .claim(Priority::Standard, Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    // Released: visible at once. A heartbeat that arrives afterwards must not
+    // push it away again.
+    h.store.release(id, Duration::ZERO, false).await.unwrap();
+    h.store.extend(id, Duration::from_secs(60)).await.unwrap();
+    assert!(
+        h.store
+            .claim(Priority::Standard, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // A claimed job is extended.
+    h.store.extend(id, Duration::from_secs(60)).await.unwrap();
+    let hidden_for: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM visible_at - now())::float8 FROM ai.jobs WHERE request_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&h.admin)
+    .await
+    .unwrap();
+    assert!(
+        hidden_for > 50.0,
+        "extended to about a minute: {hidden_for}"
+    );
 }

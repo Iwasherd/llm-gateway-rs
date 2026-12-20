@@ -2,8 +2,8 @@
 -- (`sqlx::migrate!`) and applied at start-up.
 --
 -- Vocabularies in the CHECK constraints are the exact strings of the Rust
--- enums (`domain::route`, `domain::request`, `domain::rules`). A unit test in
--- `tests/schema_vocabulary.rs` keeps them from drifting.
+-- enums (`domain::route`, `domain::request`, `domain::rules`); change both
+-- together.
 
 CREATE SCHEMA IF NOT EXISTS ai;
 

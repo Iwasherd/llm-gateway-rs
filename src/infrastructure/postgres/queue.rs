@@ -8,9 +8,11 @@
 //! the throughput ceiling of one Postgres.
 //!
 //! A claim does not delete the row. It pushes `visible_at` forward by the
-//! visibility timeout and counts a delivery; a worker that dies simply stops
-//! extending anything and the job becomes visible again. `ack` deletes the
-//! row. The delivery counter lives in the row, so the poison cap survives a
+//! visibility timeout and counts a delivery. While a worker runs the job it
+//! heartbeats (`extend`, every third of the timeout), so a job that runs far
+//! longer than the timeout is not delivered a second time; a worker that dies
+//! stops heartbeating and the job becomes visible again after at most one
+//! timeout. `ack` deletes the row. The delivery counter lives in the row, so the poison cap survives a
 //! restart and is shared by all replicas.
 
 use std::collections::HashMap;
@@ -22,6 +24,7 @@ use chrono::{DateTime, Utc};
 use prost::Message;
 use sqlx::{Postgres, Row, Transaction};
 use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::application::asynchronous::Disposition;
@@ -107,6 +110,19 @@ impl JobQueue for PgStore {
         }))
     }
 
+    async fn extend(&self, request_id: Uuid, visibility: Duration) -> PortResult<()> {
+        sqlx::query(
+            "UPDATE ai.jobs SET visible_at = now() + make_interval(secs => $2) \
+             WHERE request_id = $1 AND visible_at > now()",
+        )
+        .bind(request_id)
+        .bind(visibility.as_secs_f64())
+        .execute(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(())
+    }
+
     async fn ack(&self, request_id: Uuid) -> PortResult<()> {
         sqlx::query("DELETE FROM ai.jobs WHERE request_id = $1")
             .bind(request_id)
@@ -168,8 +184,9 @@ impl JobQueue for PgStore {
 pub struct WorkerLimits {
     /// In-flight jobs per lane and replica.
     pub prefetch: HashMap<Priority, usize>,
-    /// How long a claimed job stays invisible to other workers. A job that
-    /// runs longer is claimed again; the request lease fences the duplicate.
+    /// How long a claimed job stays invisible to other workers without a
+    /// heartbeat: the time a crashed worker's job waits before it is taken
+    /// again. A running job heartbeats, so its length does not matter.
     pub visibility: Duration,
     /// Sleep of an empty lane.
     pub poll_interval: Duration,
@@ -181,6 +198,9 @@ pub struct WorkerLimits {
     pub retry_backoff: Duration,
     /// Expired jobs failed per sweep of the expiry loop.
     pub expired_batch: i64,
+    /// How long shutdown waits for running jobs before it gives up on them
+    /// (their messages become visible again after the visibility timeout).
+    pub drain_budget: Duration,
 }
 
 impl Default for WorkerLimits {
@@ -197,11 +217,13 @@ impl Default for WorkerLimits {
             max_deliveries: 5,
             retry_backoff: Duration::from_secs(1),
             expired_batch: 50,
+            drain_budget: Duration::from_secs(620),
         }
     }
 }
 
-/// Serves every lane until `shutdown` flips; in-flight jobs finish first.
+/// Serves every lane until `shutdown` flips. Each lane then stops claiming
+/// and waits for the jobs it started, at most `limits.drain_budget`.
 pub async fn run_workers(
     queue: Arc<dyn JobQueue>,
     gateway: Gateway,
@@ -209,15 +231,13 @@ pub async fn run_workers(
     shutdown: watch::Receiver<bool>,
 ) {
     let limits = Arc::new(limits);
-    let inflight = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
-    let mut lanes = tokio::task::JoinSet::new();
+    let mut lanes = JoinSet::new();
     for priority in Priority::ALL {
         lanes.spawn(lane(
             queue.clone(),
             gateway.clone(),
             limits.clone(),
             priority,
-            inflight.clone(),
             shutdown.clone(),
         ));
     }
@@ -228,8 +248,6 @@ pub async fn run_workers(
         shutdown.clone(),
     ));
     while lanes.join_next().await.is_some() {}
-    // Jobs still running are bounded by their deadlines.
-    let _ = inflight.acquire_many(Semaphore::MAX_PERMITS as u32).await;
 }
 
 async fn pause(duration: Duration, shutdown: &mut watch::Receiver<bool>) {
@@ -239,34 +257,64 @@ async fn pause(duration: Duration, shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
+/// Waits for every task of `jobs`, at most `budget`; returns how many were
+/// still running when the budget ended.
+async fn drain(jobs: &mut JoinSet<()>, budget: Duration) -> usize {
+    let waited = tokio::time::timeout(budget, async {
+        while let Some(joined) = jobs.join_next().await {
+            if let Err(error) = joined {
+                tracing::error!(%error, "job task failed");
+            }
+        }
+    })
+    .await;
+    match waited {
+        Ok(()) => 0,
+        Err(_) => jobs.len(),
+    }
+}
+
 async fn lane(
     queue: Arc<dyn JobQueue>,
     gateway: Gateway,
     limits: Arc<WorkerLimits>,
     priority: Priority,
-    inflight: Arc<Semaphore>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let slots = Arc::new(Semaphore::new(
         limits.prefetch.get(&priority).copied().unwrap_or(2).max(1),
     ));
+    // Every job of this lane runs on a task tracked here, so shutdown can
+    // wait for exactly the jobs that are running.
+    let mut jobs: JoinSet<()> = JoinSet::new();
     let mut backoff = limits.poll_interval;
-    while !*shutdown.borrow() {
-        // A slot first: an idle slot is what makes a claim worthwhile.
-        let Ok(slot) = slots.clone().acquire_owned().await else {
-            return;
+    'serve: while !*shutdown.borrow() {
+        while jobs.try_join_next().is_some() {}
+        // A slot first: an idle slot is what makes a claim worthwhile. A
+        // full lane must still notice shutdown, and must not claim after it.
+        let slot = tokio::select! {
+            slot = slots.clone().acquire_owned() => match slot {
+                Ok(slot) => slot,
+                Err(_) => break 'serve,
+            },
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break 'serve;
+                }
+                continue 'serve;
+            }
         };
+        if *shutdown.borrow() {
+            break;
+        }
         match queue.claim(priority, limits.visibility).await {
             Ok(Some(job)) => {
                 backoff = limits.poll_interval;
-                let Ok(running) = inflight.clone().acquire_owned().await else {
-                    return;
-                };
                 let (queue, gateway) = (queue.clone(), gateway.clone());
                 let limits = limits.clone();
-                tokio::spawn(async move {
-                    handle(queue.as_ref(), &gateway, job, &limits).await;
-                    drop((slot, running));
+                jobs.spawn(async move {
+                    handle(queue, &gateway, job, &limits).await;
+                    drop(slot);
                 });
             }
             Ok(None) => {
@@ -281,10 +329,49 @@ async fn lane(
             }
         }
     }
+    let left = drain(&mut jobs, limits.drain_budget).await;
+    if left > 0 {
+        tracing::warn!(
+            left,
+            lane = priority.db_name(),
+            "jobs still running at the end of the drain budget"
+        );
+    }
 }
 
-async fn handle(queue: &dyn JobQueue, gateway: &Gateway, job: ClaimedJob, limits: &WorkerLimits) {
+/// Keeps `request_id` invisible while its job runs: every third of the
+/// visibility timeout, until the request deadline.
+async fn heartbeat(
+    queue: Arc<dyn JobQueue>,
+    request_id: Uuid,
+    visibility: Duration,
+    deadline_at: DateTime<Utc>,
+) {
+    let every = (visibility / 3).max(Duration::from_millis(100));
+    loop {
+        tokio::time::sleep(every).await;
+        if Utc::now() >= deadline_at {
+            return;
+        }
+        if let Err(error) = queue.extend(request_id, visibility).await {
+            tracing::warn!(%error, %request_id, "job heartbeat failed");
+        }
+    }
+}
+
+async fn handle(
+    queue: Arc<dyn JobQueue>,
+    gateway: &Gateway,
+    job: ClaimedJob,
+    limits: &WorkerLimits,
+) {
     let cap = limits.max_deliveries;
+    let beat = tokio::spawn(heartbeat(
+        queue.clone(),
+        job.request_id,
+        limits.visibility,
+        job.deadline_at,
+    ));
     let disposition = match job.body {
         Err(reason) => {
             tracing::warn!(request_id = %job.request_id, reason, "undecodable job dropped");
@@ -298,6 +385,9 @@ async fn handle(queue: &dyn JobQueue, gateway: &Gateway, job: ClaimedJob, limits
                 .await
         }
     };
+    // No heartbeat may land after the settle below.
+    beat.abort();
+    let _ = beat.await;
     let result = match disposition {
         Disposition::Ack => queue.ack(job.request_id).await,
         Disposition::Requeue if job.deliveries >= cap => {
@@ -344,5 +434,36 @@ async fn expiry_loop(
             Err(error) => tracing::warn!(%error, "expired job sweep failed"),
         }
         pause(Duration::from_secs(1), &mut shutdown).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn drain_waits_for_a_running_task() {
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let mut jobs = JoinSet::new();
+        jobs.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(drain(&mut jobs, Duration::from_secs(5)).await, 0);
+        assert!(done.load(Ordering::SeqCst), "drain returned too early");
+    }
+
+    #[tokio::test]
+    async fn drain_gives_up_at_its_budget_and_counts_what_is_left() {
+        let mut jobs = JoinSet::new();
+        jobs.spawn(async { tokio::time::sleep(Duration::from_secs(30)).await });
+        jobs.spawn(async {});
+        let started = std::time::Instant::now();
+        assert_eq!(drain(&mut jobs, Duration::from_millis(100)).await, 1);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

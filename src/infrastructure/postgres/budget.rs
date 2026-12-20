@@ -49,6 +49,12 @@ async fn scope_usage(
     // started attempt without a ledger row keeps counting after its
     // reservation expired: its spend is unknown until the reconciler writes
     // the estimated row (retention keeps such reservations).
+    //
+    // Reservations are deliberately not filtered by period: one held across
+    // a rollover keeps counting against the new period until its usage row
+    // or its estimated row exists. That over-counts for a short while and
+    // never lets spend escape a cap (the safe side for money); the spend
+    // side below is what resets with the period.
     let reserved: i64 = sqlx::query_scalar(
         "SELECT COALESCE(sum(est_micro_usd), 0)::bigint FROM ai.spend_reservations r \
          WHERE r.provider = $1 \

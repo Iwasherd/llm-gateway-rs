@@ -47,6 +47,8 @@ pub enum ProviderConfig {
         base_url: String,
         style: ApiStyle,
         api_key: Secret,
+        /// Version header value of the `messages` style; empty = default.
+        api_version: String,
     },
 }
 
@@ -159,14 +161,25 @@ fn provider_of(
     route: Route,
     demo: bool,
 ) -> Result<Option<ProviderConfig>, ConfigError> {
-    let (kind_key, url_key, key_key) = match route {
-        Route::Primary => ("PRIMARY_PROVIDER", "PRIMARY_BASE_URL", "PRIMARY_API_KEY"),
+    let (kind_key, url_key, key_key, version_key) = match route {
+        Route::Primary => (
+            "PRIMARY_PROVIDER",
+            "PRIMARY_BASE_URL",
+            "PRIMARY_API_KEY",
+            "PRIMARY_API_VERSION",
+        ),
         Route::Secondary => (
             "SECONDARY_PROVIDER",
             "SECONDARY_BASE_URL",
             "SECONDARY_API_KEY",
+            "SECONDARY_API_VERSION",
         ),
-        Route::Local => ("LOCAL_PROVIDER", "LOCAL_BASE_URL", "LOCAL_API_KEY"),
+        Route::Local => (
+            "LOCAL_PROVIDER",
+            "LOCAL_BASE_URL",
+            "LOCAL_API_KEY",
+            "LOCAL_API_VERSION",
+        ),
     };
     let default = if demo { "mock" } else { "none" };
     match env.text(kind_key, default).as_str() {
@@ -182,6 +195,7 @@ fn provider_of(
                 base_url: env.required(url_key)?,
                 style,
                 api_key: Secret::new(env.required(key_key)?),
+                api_version: env.text(version_key, ""),
             }))
         }
         _ => Err(ConfigError::Invalid(kind_key)),
@@ -348,6 +362,16 @@ mod tests {
         pairs.push(("PRIMARY_API_KEY", "key"));
         let config = Config::from_lookup(lookup(&pairs)).unwrap();
         assert_eq!(config.providers.len(), 1);
+        match &config.providers[0].1 {
+            ProviderConfig::Http { api_version, .. } => assert!(api_version.is_empty()),
+            other => panic!("unexpected provider {other:?}"),
+        }
+        pairs.push(("PRIMARY_API_VERSION", "2024-01-01"));
+        let config = Config::from_lookup(lookup(&pairs)).unwrap();
+        match &config.providers[0].1 {
+            ProviderConfig::Http { api_version, .. } => assert_eq!(api_version, "2024-01-01"),
+            other => panic!("unexpected provider {other:?}"),
+        }
     }
 
     #[test]

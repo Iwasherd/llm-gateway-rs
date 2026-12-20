@@ -139,7 +139,9 @@ then a probe for prepaid credit, the next UTC day for a daily cap). State
 lives in `provider_health` so all replicas share it.
 
 **Budgets with reservations, serialized by an advisory lock.** A budget has a
-provider, a scope (`global`, one `channel`, or `other`) and a monthly cap. An
+provider, a scope (`global`, one `channel`, or the `remainder` that every
+channel without its own row shares, stored under the key `other`) and a
+period cap (`month` or `day`, UTC). An
 attempt runs only if every scope it spends from still has room for its
 *estimate*. The check and the reservation insert run under
 `pg_advisory_xact_lock` keyed by provider, so two replicas cannot both take
@@ -152,6 +154,14 @@ of the usage row fails, the reservation stays and keeps counting. A
 reconciler (`application/sweep.rs`, run by every replica, idempotent) later
 writes an *estimated* ledger row, marked as such. Spend never silently leaves
 the budget. A metric counts estimated rows so drift is visible.
+
+Reservations are not filtered by budget period, on purpose: the check sums
+the ones that are still live (not expired, or started without a usage row)
+whatever period they were made in. A reservation held across a period
+rollover therefore counts against the new period until its usage row or its
+estimated row exists. That over-counts for a short time at most and never
+lets real spend escape a cap, which is the safe side for money; the cap only
+resets for spend that is already recorded.
 
 **Idempotency by canonical hash.** `request_id` is the key. The hash covers
 every field of the request that changes the answer, serialized as canonical
@@ -180,12 +190,19 @@ request; the plan is not part of the idempotency hash.
 **A job queue in Postgres, not a broker.** `Submit` inserts the request row
 and the job row in one transaction, so there is no window where one exists
 without the other. Workers claim with `FOR UPDATE SKIP LOCKED`, hide a
-claimed job for a visibility timeout, and count deliveries in the row, so a poison job is
-dropped after `JOB_MAX_DELIVERIES` even across restarts. Priority lanes
+claimed job for a visibility timeout, and count deliveries in the row, so a
+poison job is dropped after `JOB_MAX_DELIVERIES` even across restarts. A
+worker heartbeats (extends the timeout every third of it) while a job runs,
+so a job with a ten-minute deadline is not delivered twice under a 90 s
+timeout, and a crashed worker's job still comes back within one timeout.
+On shutdown every lane stops claiming and waits for the jobs it started
+(tracked tasks, bounded by a drain budget), so a deploy does not cut a paid
+call off. Priority lanes
 (interactive, standard, background, bulk) each have their own prefetch.
 Expired jobs are removed by a loop and failed as timeouts. The trade-off is
-throughput: this is built for thousands of LLM calls per minute, not millions
-of messages per second.
+throughput: the queue is polled and bounded by one Postgres, so it suits
+workloads of modest rate (it has not been benchmarked here) rather than very
+high message rates.
 
 **Authentication is a bearer token.** Tokens are configured by name, stored
 as SHA-256 digests and compared in constant time. A caller sees only requests
@@ -195,15 +212,17 @@ the service layer only needs a caller name.
 
 **Providers are a trait.** `Provider::call` takes an attempt and returns an
 answer or a classified failure. Shipped adapters: `messages` (an
-`x-api-key` plus `/v1/messages` style API), `chat` (a Bearer plus
+`x-api-key` plus `/v1/messages` style API, with a version header whose
+value is `*_API_VERSION`, default `2023-06-01`), `chat` (a Bearer plus
 `/v1/chat/completions` style API) and a scriptable `mock`. Image inputs are
 passed by URL and checked against a host allow-list; the gateway never
 handles image bytes.
 
 ## Observability
 
-- `GET /healthz` (liveness) and `GET /readyz` (database, configuration, job
-  workers) on `HEALTH_PORT`.
+- `GET /healthz` (liveness) and `GET /readyz` (database reachable, routing
+  configuration loaded, not shutting down) on `HEALTH_PORT`. It does not
+  check the job workers.
 - `GET /metrics` in Prometheus text format, all prefixed `llm_gateway_`:
   request and attempt counters and latency histograms, fallbacks by reason,
   route skips by reason, in-flight runs, daily-limit hits, circuit state and
@@ -250,6 +269,7 @@ configure each route:
 | `CALLER_TOKENS` | `name=token` pairs, comma separated; tokens have at least 16 characters. A name prefixed with `admin:` is an admin caller. Required. |
 | `{PRIMARY,SECONDARY,LOCAL}_PROVIDER` | `none`, `mock`, `messages` or `chat`. |
 | `{PRIMARY,SECONDARY,LOCAL}_BASE_URL`, `_API_KEY` | Required for `messages` and `chat`. |
+| `{PRIMARY,SECONDARY,LOCAL}_API_VERSION` | Version header value of the `messages` style (default `2023-06-01`). |
 | `DEMO_MODE`, `APPLY_DEMO_SEED` | Mock providers by default, and apply `seed/demo.sql`. |
 | `LISTEN_HOST`, `GRPC_PORT`, `HEALTH_PORT` | Defaults `127.0.0.1`, `50051`, `9090`. |
 | `IMAGE_HOST_ALLOWLIST` | Hosts image URLs may point at. |
@@ -266,9 +286,9 @@ Your own rules are rows. For example, to add an operation:
 ```sql
 INSERT INTO ai.operation_rules (operation, channel, priority, default_deadline_ms, max_deadline_ms)
 VALUES ('extract', 'pipeline', 'background', 60000, 120000);
-INSERT INTO ai.route_steps (operation, position, route, model, max_tokens)
-VALUES ('extract', 1, 'secondary', 'demo-medium', 500),
-       ('extract', 2, 'local', 'demo-local', 500);
+INSERT INTO ai.route_steps (operation, position, route, enabled, model, max_tokens, min_remaining_ms)
+VALUES ('extract', 1, 'secondary', true, 'demo-medium', 500, 3000),
+       ('extract', 2, 'local', true, 'demo-local', 500, 3000);
 ```
 
 The gateway picks the change up within `CONFIG_REFRESH_SECS`.

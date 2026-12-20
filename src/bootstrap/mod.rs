@@ -22,7 +22,7 @@ use crate::application::{Gateway, Ports, Settings};
 use crate::domain::route::Route;
 use crate::infrastructure::metrics::Metrics;
 use crate::infrastructure::postgres::PgStore;
-use crate::infrastructure::postgres::queue::run_workers;
+use crate::infrastructure::postgres::queue::{WorkerLimits, run_workers};
 use crate::infrastructure::providers::{HttpProvider, HttpProviderConfig, MockProvider};
 use crate::interface::grpc::service::{CallerPolicy, GatewayService};
 use crate::interface::http::{self, HttpState, MetricsText, Readiness};
@@ -89,11 +89,13 @@ pub fn build_providers(config: &Config) -> Result<Providers, BootstrapError> {
                 base_url,
                 style,
                 api_key,
+                api_version,
             } => Arc::new(
                 HttpProvider::new(HttpProviderConfig {
                     base_url: base_url.clone(),
                     style: *style,
                     api_key: api_key.expose().to_owned(),
+                    api_version: api_version.clone(),
                 })
                 .map_err(BootstrapError::Provider)?,
             ),
@@ -260,7 +262,10 @@ pub async fn run() -> Result<(), BootstrapError> {
     let workers = tokio::spawn(run_workers(
         Arc::new(wiring.store.clone()),
         gateway.clone(),
-        config.workers.clone(),
+        WorkerLimits {
+            drain_budget: SHUTDOWN_BUDGET,
+            ..config.workers.clone()
+        },
         shutdown_rx.clone(),
     ));
 

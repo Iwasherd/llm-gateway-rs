@@ -315,9 +315,9 @@ impl Gateway {
         }
     }
 
-    /// Writes a final result once and wakes local waiters. The database
-    /// notifies other replicas and listening callers in the same transaction
-    /// (`pg_notify` on channel `ai_result`).
+    /// Writes a final result once and wakes local waiters. A `Get` that waits
+    /// re-reads the request row every `GET_POLL` (and wakes at once for a
+    /// request finished on this replica); nothing is pushed across replicas.
     pub(crate) async fn complete(
         &self,
         target: &Completion<'_>,

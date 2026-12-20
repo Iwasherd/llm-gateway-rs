@@ -375,6 +375,11 @@ pub trait JobQueue: Send + Sync {
         priority: Priority,
         visibility: StdDuration,
     ) -> PortResult<Option<ClaimedJob>>;
+    /// Keeps a job that is still being worked on invisible for another
+    /// `visibility`. A job that is already visible again (released, or its
+    /// visibility ran out) is left alone, so a late heartbeat can never hide
+    /// a job another worker should take.
+    async fn extend(&self, request_id: Uuid, visibility: StdDuration) -> PortResult<()>;
     /// The job is done (or dropped): removes it.
     async fn ack(&self, request_id: Uuid) -> PortResult<()>;
     /// Makes the job visible again after `delay`. `counted == false` takes

@@ -360,14 +360,6 @@ impl RequestStore for PgStore {
         .execute(&mut *tx)
         .await
         .map_err(storage)?;
-        // Delivered only if the transaction commits: listeners (other
-        // replicas, long-polling callers) wake up exactly when the result is
-        // readable.
-        sqlx::query("SELECT pg_notify('ai_result', $1)")
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(storage)?;
         tx.commit().await.map_err(storage)?;
         Ok(true)
     }

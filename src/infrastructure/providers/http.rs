@@ -1,7 +1,8 @@
 //! A provider adapter for HTTP APIs with API-key auth, in the two common
 //! wire styles: a "messages" API and an OpenAI-compatible "chat completions"
-//! API. Nothing vendor specific beyond the request shape lives here; the
-//! classification of failures and stop reasons is `domain::error_class`.
+//! API. The only vendor-flavoured detail is the version header of the
+//! `messages` style (name fixed, value configurable); the classification of
+//! failures and stop reasons is `domain::error_class`.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -18,7 +19,15 @@ use crate::domain::error_class::{
 use crate::domain::request::Usage;
 
 /// Largest response body read; a bigger one is a misbehaving server.
-const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default value of the `messages` style version header.
+pub const DEFAULT_MESSAGES_VERSION: &str = "2023-06-01";
+
+/// The header that carries the API version in the `messages` style. It is a
+/// detail of that wire style (the style is modelled on one vendor's public
+/// API); the `chat` style sends no version header.
+const MESSAGES_VERSION_HEADER: &str = "anthropic-version";
 
 #[derive(Clone)]
 pub struct HttpProviderConfig {
@@ -26,6 +35,9 @@ pub struct HttpProviderConfig {
     pub base_url: String,
     pub style: ApiStyle,
     pub api_key: String,
+    /// Value of the version header of the `messages` style (ignored by the
+    /// `chat` style). Empty means [`DEFAULT_MESSAGES_VERSION`].
+    pub api_version: String,
 }
 
 impl fmt::Debug for HttpProviderConfig {
@@ -34,6 +46,7 @@ impl fmt::Debug for HttpProviderConfig {
             .field("base_url", &self.base_url)
             .field("style", &self.style)
             .field("api_key", &"<redacted>")
+            .field("api_version", &self.api_version)
             .finish()
     }
 }
@@ -41,6 +54,7 @@ impl fmt::Debug for HttpProviderConfig {
 pub struct HttpProvider {
     client: reqwest::Client,
     config: HttpProviderConfig,
+    max_body_bytes: usize,
 }
 
 impl HttpProvider {
@@ -52,7 +66,25 @@ impl HttpProvider {
             .connect_timeout(Duration::from_secs(5))
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(HttpProvider { client, config })
+        Ok(HttpProvider {
+            client,
+            config,
+            max_body_bytes: MAX_BODY_BYTES,
+        })
+    }
+
+    /// Lowers the response body cap (the default is [`MAX_BODY_BYTES`]).
+    #[must_use]
+    pub fn with_max_body_bytes(mut self, max: usize) -> HttpProvider {
+        self.max_body_bytes = max;
+        self
+    }
+
+    fn version(&self) -> &str {
+        match self.config.api_version.trim() {
+            "" => DEFAULT_MESSAGES_VERSION,
+            version => version,
+        }
     }
 
     fn url(&self) -> String {
@@ -245,6 +277,29 @@ fn transport_failure(error: &reqwest::Error) -> ProviderFailure {
     }
 }
 
+/// Reads the body, giving up as soon as it is known to exceed `cap`: at once
+/// when `Content-Length` says so, otherwise when the running total passes
+/// it. `Ok(None)` means too large; the rest of the body is never read.
+async fn read_capped(
+    mut response: reqwest::Response,
+    cap: usize,
+) -> Result<Option<Vec<u8>>, reqwest::Error> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > cap as u64)
+    {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > cap {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
+}
+
 #[async_trait]
 impl Provider for HttpProvider {
     async fn complete(&self, call: &AttemptCall) -> ProviderResult {
@@ -257,7 +312,7 @@ impl Provider for HttpProvider {
         request = match style {
             ApiStyle::Messages => request
                 .header("x-api-key", &self.config.api_key)
-                .header("anthropic-version", "2023-06-01"),
+                .header(MESSAGES_VERSION_HEADER, self.version()),
             ApiStyle::ChatCompletions => request.bearer_auth(&self.config.api_key),
         };
         let started = Instant::now();
@@ -270,11 +325,15 @@ impl Provider for HttpProvider {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(0, |secs| secs.saturating_mul(1000));
-        let bytes = response.bytes().await.map_err(|e| transport_failure(&e))?;
-        if bytes.len() > MAX_BODY_BYTES {
-            return Err(ProviderFailure::answered(ErrorClass::InvalidOutput, 0));
-        }
-        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let bytes = read_capped(response, self.max_body_bytes)
+            .await
+            .map_err(|e| transport_failure(&e))?;
+        let body: Value = match &bytes {
+            Some(bytes) => serde_json::from_slice(bytes).unwrap_or(Value::Null),
+            // An oversize error body is still classified by its status.
+            None if !status.is_success() => Value::Null,
+            None => return Err(ProviderFailure::answered(ErrorClass::InvalidOutput, 0)),
+        };
         if !status.is_success() {
             let class = classify_http(HttpFailure {
                 style,
@@ -292,126 +351,5 @@ impl Provider for HttpProvider {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use uuid::Uuid;
-
-    use super::*;
-    use crate::domain::request::{AiInput, Mode, PromptPart, RequestMeta};
-    use crate::domain::rules::tests::step;
-
-    fn call(schema: &str) -> AttemptCall {
-        AttemptCall {
-            request_id: Uuid::nil(),
-            attempt: 1,
-            operation: "summarize".into(),
-            channel: "default".into(),
-            step: step(1, crate::domain::route::Route::Primary, true),
-            max_tokens: 100,
-            timeout_ms: 1000,
-            fallback_reason: None,
-            queue_ms: 0,
-            meta: Arc::new(RequestMeta {
-                request_id: Uuid::nil(),
-                operation: "summarize".into(),
-                mode: Mode::Sync,
-                priority_hint: None,
-                channel_hint: String::new(),
-                tenant_id: None,
-                actor_id: None,
-                subject_ids: Vec::new(),
-                plan_code: String::new(),
-                daily_subject_limit_override: None,
-                deadline_ms: 0,
-                sticky_key: None,
-                trace_parent: String::new(),
-                prompt_version: String::new(),
-                caller_ref: String::new(),
-            }),
-            input: Arc::new(AiInput {
-                system: "Be brief.".into(),
-                parts: vec![
-                    PromptPart {
-                        text: "stable prefix".into(),
-                        cacheable: true,
-                    },
-                    PromptPart {
-                        text: "question".into(),
-                        cacheable: false,
-                    },
-                ],
-                response_schema_json: schema.into(),
-                ..AiInput::default()
-            }),
-        }
-    }
-
-    #[test]
-    fn the_messages_body_marks_cacheable_parts() {
-        let body = request_body(ApiStyle::Messages, &call(""));
-        let content = &body["messages"][0]["content"];
-        assert_eq!(content[0]["cache_control"]["type"], "ephemeral");
-        assert!(content[1].get("cache_control").is_none());
-        assert_eq!(body["system"], "Be brief.");
-    }
-
-    #[test]
-    fn a_schema_becomes_a_system_instruction_or_a_response_format() {
-        let schema = r#"{"type":"object"}"#;
-        let messages = request_body(ApiStyle::Messages, &call(schema));
-        assert!(messages["system"].as_str().unwrap().contains("JSON schema"));
-        let chat = request_body(ApiStyle::ChatCompletions, &call(schema));
-        assert_eq!(chat["response_format"]["type"], "json_schema");
-    }
-
-    #[test]
-    fn messages_usage_and_stop_reason_are_read() {
-        let body = json!({
-            "model": "m-served",
-            "content": [{"type": "text", "text": "hi"}, {"type": "text", "text": " there"}],
-            "stop_reason": "end_turn",
-            "usage": {"input_tokens": 10, "output_tokens": 3, "cache_read_input_tokens": 7,
-                      "cache_creation_input_tokens": 2},
-        });
-        let ok = parse_success(ApiStyle::Messages, &body, "m").unwrap();
-        assert_eq!(ok.answer_text, "hi there");
-        assert_eq!(ok.served_model, "m-served");
-        assert_eq!(ok.usage.cache_read_tokens, 7);
-        assert_eq!(ok.usage.cache_write_tokens, 2);
-        assert_eq!(ok.stop_class, None);
-    }
-
-    #[test]
-    fn chat_cached_tokens_are_split_out_of_the_prompt_tokens() {
-        let body = json!({
-            "choices": [{"message": {"content": "ok"}, "finish_reason": "length"}],
-            "usage": {"prompt_tokens": 100, "completion_tokens": 5,
-                      "prompt_tokens_details": {"cached_tokens": 60}},
-        });
-        let ok = parse_success(ApiStyle::ChatCompletions, &body, "m").unwrap();
-        assert_eq!(ok.usage.input_tokens, 40);
-        assert_eq!(ok.usage.cache_read_tokens, 60);
-        // A truncated answer is paid for but not usable.
-        assert_eq!(ok.stop_class, Some(ErrorClass::InvalidOutput));
-    }
-
-    #[test]
-    fn an_answer_without_text_is_an_empty_reply() {
-        let body = json!({"content": [], "stop_reason": "end_turn"});
-        assert_eq!(
-            parse_success(ApiStyle::Messages, &body, "m").unwrap_err(),
-            ErrorClass::EmptyReply
-        );
-    }
-
-    #[test]
-    fn the_debug_output_hides_the_key() {
-        let config = HttpProviderConfig {
-            base_url: "http://x".into(),
-            style: ApiStyle::Messages,
-            api_key: "secret-key".into(),
-        };
-        assert!(!format!("{config:?}").contains("secret-key"));
-    }
-}
+#[path = "http_tests.rs"]
+mod tests;
