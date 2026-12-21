@@ -373,4 +373,4 @@ scripts/             test database, fixture generators, file-size check
 
 ## License
 
-Not chosen yet; see `LICENSE.TODO`.
+MIT. See [LICENSE](LICENSE).

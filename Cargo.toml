@@ -3,6 +3,7 @@ name = "llm-gateway"
 version = "0.1.0"
 edition = "2024"
 description = "An LLM gateway: routing with fallback, budgets and quotas, idempotency, an async job queue."
+license = "MIT"
 publish = false
 
 [lib]
